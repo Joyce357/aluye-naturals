@@ -171,9 +171,22 @@
     return checked ? checked.value : "standard";
   }
 
+  let quoteRequestId = 0;
+  let quoteDebounceTimer = null;
+
+  function resetQuoteDisplay() {
+    zoneNameEl.textContent = "Standard delivery";
+    estimateEl.textContent = "Enter your address for an estimate";
+    rateDisplay.textContent = "—";
+    shippingAmountEl.textContent = "—";
+    totalAmountEl.textContent = "$" + subtotal.toFixed(2);
+    unavailableMsg.classList.add("hidden");
+  }
+
   function refreshQuote() {
     const method = selectedMethod();
     if (method === "pickup") {
+      quoteRequestId += 1;
       rateDisplay.textContent = "Free";
       zoneNameEl.textContent = "Local pickup";
       estimateEl.textContent = "Ready in 1-2 business days";
@@ -182,6 +195,12 @@
       totalAmountEl.textContent = "$" + subtotal.toFixed(2);
       return;
     }
+    if (!countryInput.value.trim()) {
+      quoteRequestId += 1;
+      resetQuoteDisplay();
+      return;
+    }
+    const requestId = ++quoteRequestId;
     const params = new URLSearchParams({
       address: addressInput.value,
       city: cityInput.value,
@@ -192,6 +211,7 @@
     fetch("/api/shipping-quote", { method: "POST", body: params })
       .then((r) => r.json())
       .then((quote) => {
+        if (requestId !== quoteRequestId) return;
         if (quote.available) {
           rateDisplay.textContent = "$" + Number(quote.rate).toFixed(2);
           zoneNameEl.textContent = quote.zone_name || "Standard delivery";
@@ -200,6 +220,8 @@
           shippingAmountEl.textContent = "$" + Number(quote.rate).toFixed(2);
           totalAmountEl.textContent = "$" + (subtotal + Number(quote.rate)).toFixed(2);
         } else {
+          zoneNameEl.textContent = "Standard delivery";
+          estimateEl.textContent = "Delivery unavailable for this address";
           rateDisplay.textContent = "—";
           shippingAmountEl.textContent = "—";
           totalAmountEl.textContent = "$" + subtotal.toFixed(2);
@@ -211,10 +233,21 @@
       });
   }
 
+  function scheduleRefreshQuote() {
+    clearTimeout(quoteDebounceTimer);
+    quoteDebounceTimer = setTimeout(refreshQuote, 250);
+  }
+
   addressInput.addEventListener("blur", refreshQuote);
+  addressInput.addEventListener("change", refreshQuote);
   cityInput.addEventListener("blur", refreshQuote);
+  cityInput.addEventListener("change", refreshQuote);
   postalInput.addEventListener("blur", refreshQuote);
+  postalInput.addEventListener("change", refreshQuote);
+  postalInput.addEventListener("input", scheduleRefreshQuote);
   countryInput.addEventListener("blur", refreshQuote);
+  countryInput.addEventListener("change", refreshQuote);
+  countryInput.addEventListener("input", scheduleRefreshQuote);
   methodInputs.forEach((el) => el.addEventListener("change", refreshQuote));
 
   {% if paypal_client_id %}

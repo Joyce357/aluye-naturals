@@ -1031,6 +1031,170 @@ def test_admin_order_email_customer_smtp_failure(monkeypatch):
         assert "Email could not be sent: Authentication rejected" in html
 
 
+def test_shipping_zone_scarborough_canada_and_empty_country_not_rest_of_world():
+    db_path = os.path.join(tempfile.mkdtemp(), "shipping.db")
+    app = create_app(
+        {
+            "TESTING": True,
+            "SECRET_KEY": "shipping-zone-test",
+            "ADMIN_DATABASE": db_path,
+        }
+    )
+    client = app.test_client()
+    client.post("/cart/add/chlorophyll-whipped-shea-butter", data={"quantity": "1"})
+
+    # Initial GET /checkout with no country entered must NOT display Rest of World ($35)
+    initial_checkout = client.get("/checkout")
+    assert initial_checkout.status_code == 200
+    initial_html = initial_checkout.get_data(as_text=True)
+    assert "Rest of World" not in initial_html
+    assert "Standard delivery" in initial_html
+
+    # Empty country (e.g. postal code blurred before country entered) must NOT match Rest of World
+    empty_country = client.post(
+        "/api/shipping-quote",
+        data={"city": "Scarborough", "postal_code": "M1E 2N8", "country": "", "shipping_method": "standard"},
+    ).get_json()
+    assert empty_country["available"] is False
+    assert empty_country["zone_name"] is None
+
+    # Scarborough, Ontario, Canada (M1E 2N8) must match Ontario (local), never Rest of World
+    scarborough = client.post(
+        "/api/shipping-quote",
+        data={"city": "Scarborough", "postal_code": "M1E 2N8", "country": "Canada", "shipping_method": "standard"},
+    ).get_json()
+    assert scarborough["available"] is True
+    assert scarborough["zone_name"] == "Ontario (local)"
+    assert scarborough["zone_name"] != "Rest of World"
+    assert scarborough["rate"] == 8.0
+
+    # Checkout GET with Canadian query parameters renders the backend zone accurately
+    preview = client.get("/checkout?country=Canada&postal_code=M1E+2N8").get_data(as_text=True)
+    assert "Ontario (local)" in preview
+    assert "Rest of World" not in preview
+
+
+def test_shipping_zone_canada_variants_and_prefixes():
+    db_path = os.path.join(tempfile.mkdtemp(), "shipping-ca.db")
+    app = create_app(
+        {
+            "TESTING": True,
+            "SECRET_KEY": "shipping-ca-test",
+            "ADMIN_DATABASE": db_path,
+        }
+    )
+    client = app.test_client()
+
+    # Common lowercase/abbreviated/formatted Canada values and postal code formats
+    for country_val, postal_val in [
+        ("Canada", "M1E 2N8"),
+        ("CA", "M1E 2N8"),
+        ("CAN", "m1e-2n8"),
+        ("canada", "K1A0B1"),
+        ("  Canada  ", "L5B 2C9"),
+        ("Ontario, Canada", "N2L 3G1"),
+    ]:
+        quote = client.post(
+            "/api/shipping-quote",
+            data={"city": "Scarborough", "postal_code": postal_val, "country": country_val, "shipping_method": "standard"},
+        ).get_json()
+        assert quote["available"] is True, (country_val, postal_val, quote)
+        assert quote["zone_name"] == "Ontario (local)", (country_val, postal_val, quote)
+        assert quote["rate"] == 8.0
+
+    # Recognized non-Ontario Canadian prefix falls back to generic Canada zone ("Rest of Canada")
+    bc_quote = client.post(
+        "/api/shipping-quote",
+        data={"city": "Vancouver", "postal_code": "V6B 1A1", "country": "Canada", "shipping_method": "standard"},
+    ).get_json()
+    assert bc_quote["available"] is True
+    assert bc_quote["zone_name"] == "Rest of Canada"
+    assert bc_quote["rate"] == 15.0
+
+
+def test_shipping_zone_canada_unknown_prefix_never_falls_into_rest_of_world():
+    import admin
+    import database
+
+    db_path = os.path.join(tempfile.mkdtemp(), "shipping-ca-fallback.db")
+    app = create_app(
+        {
+            "TESTING": True,
+            "SECRET_KEY": "shipping-ca-fallback-test",
+            "ADMIN_DATABASE": db_path,
+        }
+    )
+    client = app.test_client()
+
+    # With Rest of Canada present, an unrecognized Canadian prefix uses Rest of Canada
+    with_generic = client.post(
+        "/api/shipping-quote",
+        data={"city": "Whitehorse", "postal_code": "Y1A 2C6", "country": "Canada", "shipping_method": "standard"},
+    ).get_json()
+    assert with_generic["available"] is True
+    assert with_generic["zone_name"] == "Rest of Canada"
+    assert with_generic["rate"] == 15.0
+
+    # When no generic Canada zone exists, Canada MUST return unavailable/manual quote — NEVER Rest of World
+    with app.app_context():
+        database.execute_write("UPDATE shipping_zones SET enabled = 0 WHERE name = 'Rest of Canada'")
+        admin.save_setting("settings", {"shipping_manual_quote_enabled": True})
+
+    without_generic = client.post(
+        "/api/shipping-quote",
+        data={"city": "Whitehorse", "postal_code": "Y1A 2C6", "country": "Canada", "shipping_method": "standard"},
+    ).get_json()
+    assert without_generic["available"] is False
+    assert without_generic["zone_name"] is None
+    assert without_generic["rate"] is None
+    assert without_generic["needs_quote"] is True
+
+
+def test_shipping_zone_us_and_rest_of_world():
+    import database
+
+    db_path = os.path.join(tempfile.mkdtemp(), "shipping-intl.db")
+    app = create_app(
+        {
+            "TESTING": True,
+            "SECRET_KEY": "shipping-intl-test",
+            "ADMIN_DATABASE": db_path,
+        }
+    )
+    client = app.test_client()
+
+    # U.S. addresses match United States zone only
+    for us_country in ("United States", "US", "USA", "U.S.A.", "United States of America"):
+        us_quote = client.post(
+            "/api/shipping-quote",
+            data={"city": "New York", "postal_code": "10001", "country": us_country, "shipping_method": "standard"},
+        ).get_json()
+        assert us_quote["available"] is True, (us_country, us_quote)
+        assert us_quote["zone_name"] == "United States", (us_country, us_quote)
+        assert us_quote["rate"] == 25.0
+
+    # Non-Canada / non-U.S. countries use Rest of World when enabled
+    uk_quote = client.post(
+        "/api/shipping-quote",
+        data={"city": "London", "postal_code": "SW1A 1AA", "country": "United Kingdom", "shipping_method": "standard"},
+    ).get_json()
+    assert uk_quote["available"] is True
+    assert uk_quote["zone_name"] == "Rest of World"
+    assert uk_quote["rate"] == 35.0
+
+    # If United States zone is disabled, U.S. must NOT fall into Rest of World
+    with app.app_context():
+        database.execute_write("UPDATE shipping_zones SET enabled = 0 WHERE name = 'United States'")
+
+    us_disabled = client.post(
+        "/api/shipping-quote",
+        data={"city": "New York", "postal_code": "10001", "country": "United States", "shipping_method": "standard"},
+    ).get_json()
+    assert us_disabled["available"] is False
+    assert us_disabled["zone_name"] is None
+
+
+
 
 
 

@@ -2,6 +2,7 @@ import csv
 import io
 import json
 import os
+import re
 import sqlite3
 import database
 from sqlalchemy import text
@@ -683,6 +684,43 @@ CANADIAN_PROVINCE_PREFIXES = {
 }
 
 
+def _normalize_country(country):
+    cleaned = re.sub(r"[^a-z\s]", "", (country or "").strip().lower())
+    return " ".join(cleaned.split())
+
+
+def _normalize_postal_code(postal_code):
+    return re.sub(r"[\s-]+", "", (postal_code or "").strip().upper())
+
+
+def _parse_postal_prefixes(raw_prefixes):
+    return [
+        re.sub(r"[\s-]+", "", part).upper()
+        for part in re.split(r"[,;\s]+", raw_prefixes or "")
+        if part.strip()
+    ]
+
+
+def _is_usa_zone(zone):
+    name = (zone["name"] or "").strip().lower()
+    return "united states" in name or name in ("us", "usa")
+
+
+def _is_rest_of_world_zone(zone):
+    name = (zone["name"] or "").strip().lower()
+    return "rest of world" in name
+
+
+def _is_generic_canada_zone(zone):
+    name = (zone["name"] or "").strip().lower()
+    return (
+        not _parse_postal_prefixes(zone["postal_prefixes"])
+        and "canada" in name
+        and not _is_usa_zone(zone)
+        and not _is_rest_of_world_zone(zone)
+    )
+
+
 def calculate_shipping(postal_code, country, method="standard"):
     """Zone-based shipping calculation (no external geocoding API).
     Returns dict: {available, rate, zone_name, needs_quote}."""
@@ -690,31 +728,62 @@ def calculate_shipping(postal_code, country, method="standard"):
     if method == "pickup" and settings.get("shipping_pickup_enabled"):
         return {"available": True, "rate": 0.0, "zone_name": "Local pickup", "needs_quote": False}
 
-    country_norm = (country or "").strip().lower()
-    postal_norm = (postal_code or "").strip().upper().replace(" ", "")
-    fsa_letter = postal_norm[0] if postal_norm else ""
-    is_canada = "canada" in country_norm or country_norm in ("ca", "can")
+    country_norm = _normalize_country(country)
+    postal_norm = _normalize_postal_code(postal_code)
+    country_tokens = country_norm.split()
+    is_canada = (
+        country_norm in ("ca", "can", "canada")
+        or "canada" in country_tokens
+    )
     is_usa = country_norm in ("us", "usa", "united states", "united states of america")
 
     zones = database.fetch_all("SELECT * FROM shipping_zones WHERE enabled = 1")
 
-
     if is_canada:
+        if postal_norm:
+            best_zone = None
+            best_prefix_len = 0
+            for zone in zones:
+                if _is_usa_zone(zone) or _is_rest_of_world_zone(zone):
+                    continue
+                prefixes = _parse_postal_prefixes(zone["postal_prefixes"])
+                for prefix in prefixes:
+                    if postal_norm.startswith(prefix) and len(prefix) > best_prefix_len:
+                        best_zone = zone
+                        best_prefix_len = len(prefix)
+            if best_zone is not None:
+                return {
+                    "available": True,
+                    "rate": best_zone["rate"],
+                    "zone_name": best_zone["name"],
+                    "needs_quote": False,
+                }
         for zone in zones:
-            prefixes = [p.strip() for p in (zone["postal_prefixes"] or "").split(",") if p.strip()]
-            if prefixes and fsa_letter in prefixes:
-                return {"available": True, "rate": zone["rate"], "zone_name": zone["name"], "needs_quote": False}
-        for zone in zones:
-            if not (zone["postal_prefixes"] or "").strip() and "canada" in zone["name"].lower():
-                return {"available": True, "rate": zone["rate"], "zone_name": zone["name"], "needs_quote": False}
+            if _is_generic_canada_zone(zone):
+                return {
+                    "available": True,
+                    "rate": zone["rate"],
+                    "zone_name": zone["name"],
+                    "needs_quote": False,
+                }
     elif is_usa:
         for zone in zones:
-            if "united states" in zone["name"].lower():
-                return {"available": True, "rate": zone["rate"], "zone_name": zone["name"], "needs_quote": False}
-    else:
+            if _is_usa_zone(zone) and not _is_rest_of_world_zone(zone):
+                return {
+                    "available": True,
+                    "rate": zone["rate"],
+                    "zone_name": zone["name"],
+                    "needs_quote": False,
+                }
+    elif country_norm:
         for zone in zones:
-            if "rest of world" in zone["name"].lower():
-                return {"available": True, "rate": zone["rate"], "zone_name": zone["name"], "needs_quote": False}
+            if _is_rest_of_world_zone(zone):
+                return {
+                    "available": True,
+                    "rate": zone["rate"],
+                    "zone_name": zone["name"],
+                    "needs_quote": False,
+                }
 
     needs_quote = bool(settings.get("shipping_manual_quote_enabled"))
     return {"available": False, "rate": None, "zone_name": None, "needs_quote": needs_quote}
